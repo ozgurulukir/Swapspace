@@ -1,9 +1,14 @@
 config* 
+config.log
 *.in 
 *~ 
 src/*.in 
 src/*~
 src/hog
+tests/test_swaps
+tests/test_state
+tests/test_memory
+tests/test_opts
 autom4te.cache
 Makefile
 .deps
@@ -12,3 +17,4 @@ swapspace
 swapspace-*
 *.m4
 *.o
+.opencode
