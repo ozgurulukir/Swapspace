@@ -441,6 +441,63 @@ START_TEST(test_set_cache_elasticity_updates_value)
 }
 END_TEST
 
+/* Memory snapshot: 10 GB RAM, no swap, free memory given in 0.01% units */
+static memsize_t target_for_free(int free_basis_points)
+{
+  struct memstate st = {0};
+  st.MemTotal = 10000000000LL;
+  st.MemFree = st.MemTotal / 10000 * free_basis_points;
+  return target_from_state(&st);
+}
+
+START_TEST(test_memory_target_predictive_allocates_before_limit)
+{
+  memsize_t req = 0;
+  // Free falls 0.5 points/s from 60% to 30%: still above lower_freelimit (20)
+  for (int i = 0; i < 60; i++)
+  {
+    runclock = 1 + i;
+    req = target_for_free(6000 - 50 * i);
+  }
+  // Ended at 30.5% free: above lower_freelimit, so plain thresholds stay quiet
+  struct memstate last = {0};
+  last.MemTotal = 10000000000LL;
+  last.MemFree = last.MemTotal / 10000 * (6000 - 50 * 59);
+  ck_assert_int_ge(pct_free(&last), lower_freelimit);
+  ck_assert(req > 0);
+}
+END_TEST
+
+START_TEST(test_memory_target_without_prediction_waits_for_limit)
+{
+  set_predictive(0);
+  memsize_t req = 0;
+  for (int i = 0; i < 60; i++)
+  {
+    runclock = 1 + i;
+    req = target_for_free(6000 - 50 * i);
+  }
+  ck_assert_int_eq(req, 0);
+}
+END_TEST
+
+START_TEST(test_memory_target_predictive_holds_dealloc_while_shrinking)
+{
+  memsize_t req = 0;
+  // 90% -> ~72% free: above upper_freelimit (60) but shrinking towards it
+  for (int i = 0; i < 60; i++)
+  {
+    runclock = 1 + i;
+    req = target_for_free(9000 - 30 * i);
+  }
+  ck_assert_int_eq(req, 0);
+
+  // Same level with a flat history would reclaim swap
+  set_predictive(0);
+  ck_assert(target_for_free(7200) < 0);
+}
+END_TEST
+
 Suite *memory_suite(void)
 {
   Suite *s = suite_create("Memory");
@@ -461,6 +518,9 @@ Suite *memory_suite(void)
   tcase_add_test(tc, test_set_upper_freelimit_updates_value);
   tcase_add_test(tc, test_set_buffer_elasticity_updates_value);
   tcase_add_test(tc, test_set_cache_elasticity_updates_value);
+  tcase_add_test(tc, test_memory_target_predictive_allocates_before_limit);
+  tcase_add_test(tc, test_memory_target_without_prediction_waits_for_limit);
+  tcase_add_test(tc, test_memory_target_predictive_holds_dealloc_while_shrinking);
   suite_add_tcase(s, tc);
   return s;
 }

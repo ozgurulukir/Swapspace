@@ -127,6 +127,7 @@ void free_swapfile(long long maxsize)
 void state_reset(void);
 
 /* Include state.c directly */
+#include "../src/bandit.h"
 #include "../src/state.c"
 
 /* Reset all static state to defaults */
@@ -182,14 +183,61 @@ START_TEST(test_handle_requirements_diet_from_need_diet)
 }
 END_TEST
 
-START_TEST(test_handle_requirements_thrashing_to_diet)
+START_TEST(test_handle_requirements_thrashing_does_not_block_alloc)
 {
+  /* Regression: thrashing (heavy pswpin under memory pressure) used to
+   * park the daemon in st_diet before memory_target() was even read, so
+   * a needed swapfile was never allocated while pressure persisted and
+   * apps were OOM-killed.  Thrashing must not suppress urgent alloc. */
   need_diet = false;
-  the_state = st_hungry;
+  the_state = st_steady;
   thrashing_value = true;
+  last_memory_target = 2 * MEGA;
+  alloc_result = true;
+  timer = 2;
   handle_requirements();
-  ck_assert_int_eq(the_state, st_diet);
   ck_assert_int_eq(thrashing_calls, 1);
+  ck_assert_int_eq(alloc_calls, 1);
+  ck_assert_int_eq(last_alloc_size, 2 * MEGA);
+  ck_assert_int_ne(the_state, st_diet);
+  ck_assert_int_eq(the_state, st_hungry);
+}
+END_TEST
+
+START_TEST(test_handle_requirements_thrashing_holds_dealloc_without_diet)
+{
+  /* Thrashing still holds deallocation for the tick, but must not enter
+   * st_diet nor reset the timer (that would delay the next allocation
+   * by a whole cooldown).  timer starts at one cooldown (600) and one
+   * tick must decrement it to 599: the tick was processed, but no
+   * state_to()/timer_reset() ran -- a reset would restore timer to
+   * adaptive_cd (600 by default, up to 1200 adaptive), not 599. */
+  need_diet = false;
+  the_state = st_overfed;
+  thrashing_value = true;
+  last_memory_target = -MEGA;
+  timer = 600;
+  handle_requirements();
+  ck_assert_int_eq(free_calls, 0);
+  ck_assert_int_eq(the_state, st_overfed);
+  ck_assert_int_eq(timer, 599);
+}
+END_TEST
+
+START_TEST(test_handle_requirements_thrashing_holds_steady_without_overfed)
+{
+  /* The thrashing gate must also hold the per-state switch for this
+   * tick: st_steady with a negative target would normally transition
+   * to st_overfed, but thrashing must leave the state untouched (and
+   * free nothing) instead of entering/transitioning via that path. */
+  need_diet = false;
+  the_state = st_steady;
+  thrashing_value = true;
+  last_memory_target = -MEGA;
+  timer = 2;
+  handle_requirements();
+  ck_assert_int_eq(the_state, st_steady);
+  ck_assert_int_eq(free_calls, 0);
 }
 END_TEST
 
@@ -348,6 +396,45 @@ START_TEST(test_adaptive_cooldown_update_stable_decays_cd)
 }
 END_TEST
 
+START_TEST(test_bandit_policy_flap_is_penalised_and_bounded)
+{
+  strcpy(set_cooldown_policy(0), "bandit");
+  cooldown_time = 600;
+  cooldown_max = 1200;
+  adaptive_cd = 600;
+  thrash_count = 0;
+  runclock = 100;
+  last_alloc_tick = 100;
+  last_dealloc_tick = 100;
+
+  adaptive_cooldown_update(true, true);
+
+  ck_assert_int_eq(thrash_count, 1);
+  ck_assert_int_ge(adaptive_cd, 600);
+  ck_assert_int_le(adaptive_cd, 1200);
+  int pulls = 0;
+  for (int a = 0; a < bandit_arm_count(); a++) pulls += bandit_arm_pulls(a);
+  ck_assert_int_eq(pulls, 1);
+}
+END_TEST
+
+START_TEST(test_bandit_policy_settled_resets_thrash_count)
+{
+  strcpy(set_cooldown_policy(0), "bandit");
+  cooldown_time = 600;
+  cooldown_max = 1200;
+  adaptive_cd = 600;
+  thrash_count = 3;
+  last_alloc_tick = 100;
+  last_dealloc_tick = 5000;
+  runclock = 5000;
+
+  adaptive_cooldown_update(false, true);
+
+  ck_assert_int_eq(thrash_count, 0);
+}
+END_TEST
+
 START_TEST(test_set_cooldown_changes_base)
 {
   cooldown_time = 600;
@@ -398,7 +485,9 @@ Suite *state_suite(void)
   tcase_add_checked_fixture(tc, setup, teardown);
   tcase_add_test(tc, test_request_diet_sets_flag);
   tcase_add_test(tc, test_handle_requirements_diet_from_need_diet);
-  tcase_add_test(tc, test_handle_requirements_thrashing_to_diet);
+  tcase_add_test(tc, test_handle_requirements_thrashing_does_not_block_alloc);
+  tcase_add_test(tc, test_handle_requirements_thrashing_holds_dealloc_without_diet);
+  tcase_add_test(tc, test_handle_requirements_thrashing_holds_steady_without_overfed);
   tcase_add_test(tc, test_handle_requirements_alloc_success_transitions_hungry);
   tcase_add_test(tc, test_handle_requirements_alloc_failure_keeps_state);
   tcase_add_test(tc, test_handle_requirements_timeout_overfed_transitions_steady);
@@ -410,6 +499,8 @@ Suite *state_suite(void)
   tcase_add_test(tc, test_handle_requirements_st_hungry_noop);
   tcase_add_test(tc, test_adaptive_cooldown_update_thrash_increases_cd);
   tcase_add_test(tc, test_adaptive_cooldown_update_stable_decays_cd);
+  tcase_add_test(tc, test_bandit_policy_flap_is_penalised_and_bounded);
+  tcase_add_test(tc, test_bandit_policy_settled_resets_thrash_count);
   tcase_add_test(tc, test_set_cooldown_changes_base);
   tcase_add_test(tc, test_timer_ticks_and_timeouts);
   suite_add_tcase(s, tc);

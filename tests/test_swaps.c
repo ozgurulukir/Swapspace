@@ -45,7 +45,17 @@ void log_perr(int priority, const char msg[], int fault_errno) {}
 void log_perr_str(int priority, const char msg[], const char arg[], int err) {}
 void log_discrep(int priority, const char msg[], int swapfile,
     long long expected, long long found) {}
-int runcommand(const char cmd[], const char arg[]) { return 0; }
+static int runcommand_mkswap_result = 0;
+static char last_runcommand_cmd[64];
+static int runcommand_calls = 0;
+int runcommand(const char cmd[], const char arg[])
+{
+  (void)arg;
+  runcommand_calls++;
+  snprintf(last_runcommand_cmd, sizeof(last_runcommand_cmd), "%s", cmd);
+  if (strcmp(cmd, "mkswap") == 0) return runcommand_mkswap_result;
+  return 0;
+}
 int runcommandformat(const char fmt[], const char cmd[], const char arg[]) { return 0; }
 int swapon(const char path[], int flags) { return 0; }
 int swapoff(const char path[]) { return 0; }
@@ -260,6 +270,9 @@ static void setup(void)
   mock_data = NULL;
   mock_data_len = 0;
   mock_data_pos = 0;
+  runcommand_mkswap_result = 0;
+  runcommand_calls = 0;
+  last_runcommand_cmd[0] = '\0';
 }
 
 static void teardown(void)
@@ -442,6 +455,32 @@ START_TEST(test_retirable_logic)
 }
 END_TEST
 
+START_TEST(test_enable_swapfile_uses_path_mkswap_first)
+{
+  /* Regression (7469e37): enable_swapfile hard-coded "/sbin/mkswap",
+   * breaking allocation on merged-usr/sandboxed systems where that path
+   * is absent.  It must try plain "mkswap" (PATH lookup) first. */
+  runcommand_mkswap_result = 0;
+  runcommand_calls = 0;
+  last_runcommand_cmd[0] = '\0';
+  ck_assert(enable_swapfile("7"));
+  ck_assert_str_eq(last_runcommand_cmd, "mkswap");
+  ck_assert_int_eq(runcommand_calls, 1);
+}
+END_TEST
+
+START_TEST(test_enable_swapfile_falls_back_to_sbin_mkswap)
+{
+  /* If PATH lookup fails, fall back to /sbin/mkswap before giving up. */
+  runcommand_mkswap_result = 1;
+  runcommand_calls = 0;
+  last_runcommand_cmd[0] = '\0';
+  ck_assert(enable_swapfile("7"));
+  ck_assert_str_eq(last_runcommand_cmd, "/sbin/mkswap");
+  ck_assert_int_eq(runcommand_calls, 2);
+}
+END_TEST
+
 Suite *swap_suite(void)
 {
   Suite *s = suite_create("Swapspace");
@@ -460,6 +499,8 @@ Suite *swap_suite(void)
   tcase_add_test(tc, test_retire_all_clears_all);
   tcase_add_test(tc, test_find_retirable_returns_none);
   tcase_add_test(tc, test_retirable_logic);
+  tcase_add_test(tc, test_enable_swapfile_uses_path_mkswap_first);
+  tcase_add_test(tc, test_enable_swapfile_falls_back_to_sbin_mkswap);
   suite_add_tcase(s, tc);
   return s;
 }

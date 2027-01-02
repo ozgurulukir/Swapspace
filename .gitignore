@@ -9,6 +9,8 @@ tests/test_swaps
 tests/test_state
 tests/test_memory
 tests/test_opts
+tests/test_predict
+tests/test_bandit
 autom4te.cache
 Makefile
 .deps

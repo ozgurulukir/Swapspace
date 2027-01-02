@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 
 #include "log.h"
 #include "main.h"
+#include "bandit.h"
 #include "memory.h"
 #include "state.h"
 #include "support.h"
@@ -65,6 +66,17 @@ static void adaptive_cooldown_update(bool did_alloc, bool did_dealloc)
     time_t gap = last_alloc_tick > last_dealloc_tick
         ? last_alloc_tick - last_dealloc_tick
         : last_dealloc_tick - last_alloc_tick;
+
+    if (bandit_enabled())
+    {
+      const bool flapped = gap < adaptive_cd;
+      thrash_count = flapped ? thrash_count + 1 : 0;
+      bandit_reward(flapped);
+      adaptive_cd = cooldown_time * bandit_choose() / 100;
+      if (adaptive_cd > cooldown_max) adaptive_cd = cooldown_max;
+      if (adaptive_cd < cooldown_time) adaptive_cd = cooldown_time;
+      return;
+    }
 
     if (gap < adaptive_cd)
     {
@@ -146,14 +158,19 @@ void handle_requirements(void)
     return;
   }
 
-  if (unlikely(check_thrashing()))
-  {
-#ifndef NO_CONFIG
-    if (verbose) logm(LOG_NOTICE, "Thrashing detected, halting allocation");
-#endif
-    if (the_state != st_diet) state_to(st_diet);
-    return;
-  }
+  /* Sample thrashing for this tick, but do not act on it yet.
+   * Regression note (47b67bb/7469e37): thrashing used to be checked here,
+   * before memory_target(), and parked the daemon in st_diet for a whole
+   * adaptive cooldown (up to 1200s).  Under memory pressure pswpin rises
+   * precisely when more swap is needed, so allocation stayed suppressed
+   * exactly when apps needed it and the OOM killer struck instead.
+   * Thrashing is a symptom of too little swap, not a reason to withhold
+   * it: urgent allocation below therefore takes precedence.  The gate
+   * only suppresses deallocation/state transitions for this tick.
+   * st_diet remains reserved for genuine allocation failure (alloc_swapfile
+   * -> request_diet) and explicit diet requests.
+   */
+  const bool thrashing = unlikely(check_thrashing());
 
   const memsize_t reqbytes = memory_target();
   if (unlikely(reqbytes == MEMSIZE_ERROR)) return;
@@ -163,7 +180,8 @@ void handle_requirements(void)
 #endif
   timer_tick();
 
-  // Allocation: need more memory and not in diet state
+  // Allocation: need more memory and not in diet state.
+  // Checked before the thrashing gate so pressure always allocates promptly.
   if (unlikely(reqbytes > 0) && likely(the_state != st_diet))
   {
     if (likely(alloc_swapfile(reqbytes)))
@@ -171,6 +189,18 @@ void handle_requirements(void)
       adaptive_cooldown_update(true, false);
       state_to(st_hungry);
     }
+    oldreqbytes = reqbytes;
+    return;
+  }
+
+  // Thrashing: don't shrink swap or change state this tick, but don't
+  // enter st_diet either (see above) -- allocation resumes next tick
+  // as soon as memory_target() asks for it, timer is not reset.
+  if (unlikely(thrashing))
+  {
+#ifndef NO_CONFIG
+    if (verbose) logm(LOG_NOTICE, "Thrashing detected, halting deallocation");
+#endif
     oldreqbytes = reqbytes;
     return;
   }

@@ -32,6 +32,8 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 #include <sys/param.h>
 
 #include "memory.h"
+#include "bandit.h"
+#include "predict.h"
 #include "opts.h"
 #include "support.h"
 #include "state.h"
@@ -87,6 +89,8 @@ struct option
 /// Available options, sorted alphabetically by long option name
 static const struct option options[] =
 {
+  { "bandit_epsilon",	'E', at_num,  0, 50, set_bandit_epsilon,
+  "Bandit exploration rate in percent (default 10)" },
   { "buffer_elasticity",'B', at_num,  0, 100, set_buffer_elasticity,
   "Consider n% of buffer memory to be \"available\"" },
   { "cache_elasticity",	'C', at_num,  0, 100, set_cache_elasticity,
@@ -95,6 +99,8 @@ static const struct option options[] =
   "Use configuration file s" },
   { "cooldown",		'a', at_num,  0, LONG_MAX, set_cooldown,
   "Give allocation attempts n seconds to settle" },
+  { "cooldown_policy",	'A', at_str,  1, 16, set_cooldown_policy,
+  "Cooldown tuning: heuristic (default) or bandit" },
   { "daemon",		'd', at_none, 0, 0, set_daemon,
   "Run quietly in background" },
   { "erase",		'e', at_none, 0, 0, set_erase,
@@ -115,6 +121,14 @@ static const struct option options[] =
   "Wipe disk space occupied swapfiles after use" },
   { "pidfile",		'p', at_str,  0, PATH_MAX, set_pidfile,
   "Write process identifier to file s" },
+  { "predict_horizon",	'H', at_num,  10, 600, set_predict_horizon,
+  "Forecast free space n seconds ahead (default 60)" },
+  { "predict_model",	'O', at_str,  1, 16, set_predict_model,
+  "Forecast model: trend (default), seasonal or logistic" },
+  { "predict_risk",	'R', at_num,  1, 99, set_predict_risk,
+  "Logistic model: allocate early above n% risk (default 60)" },
+  { "predictive",	'T', at_num,  0, 1, set_predictive,
+  "Forecast-based early allocation: 1 = on (default), 0 = off" },
   { "quiet",		'q', at_none, 0, 0, set_quiet,
   "Suppress informational output" },
   { "swappath",		's', at_str,  1, PATH_MAX, set_swappath,
@@ -539,6 +553,8 @@ bool configure(int argc, char *argv[])
 
   if (!main_check_config() ||
       !memory_check_config() ||
+      !predict_check_config() ||
+      !bandit_check_config() ||
       !swaps_check_config() ||
       !swapfs_large_enough())
     return false;

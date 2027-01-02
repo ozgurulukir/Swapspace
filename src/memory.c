@@ -27,9 +27,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "log.h"
 #include "memory.h"
+#include "predict.h"
 #include "opts.h"
 #include "support.h"
 
@@ -436,6 +438,48 @@ static memsize_t ideal_swapsize(memsize_t totalspace, memsize_t freespace)
 }
 
 
+/// Policy decision for a given memory snapshot (no I/O)
+static memsize_t target_from_state(const struct memstate *st)
+{
+  assert(upper_freelimit > lower_freelimit);
+
+  const int freepct = pct_free(st);
+  memsize_t request = 0;
+
+  // Policy: once we hit either freelimit, steer for "freetarget"% free space
+  // TODO: Use /proc/sys/vm/min_free_kbytes when no swap yet allocated?
+  if (freepct < lower_freelimit || freepct > upper_freelimit)
+    request = ideal_swapsize(space_total(st), space_free(st));
+
+  if (predictive_enabled())
+  {
+    const time_t wall = time(NULL);
+    struct tm tmv;
+    const int secs = localtime_r(&wall, &tmv)
+        ? tmv.tm_hour * 3600 + tmv.tm_min * 60 + tmv.tm_sec : 0;
+    predict_observe(freepct, runclock, secs, lower_freelimit);
+
+    // Free space is forecast to cross the lower limit: allocate early.
+    if (request == 0 && predict_alloc_early(lower_freelimit))
+    {
+      // Size the swapfile for where free space is heading, not where it is:
+      // otherwise a system still above freetarget would never qualify.
+      double drop_pct = freepct - predict_free_pct(predict_horizon_secs());
+      if (drop_pct < 0.0) drop_pct = 0.0;
+      const memsize_t total = space_total(st);
+      const memsize_t expected_free = space_free(st) - (total / 100) * (memsize_t)drop_pct;
+      const memsize_t early = ideal_swapsize(total, expected_free > 0 ? expected_free : 0);
+      if (early > 0) request = early;
+    }
+    // Free space is shrinking: do not give swap back right now.
+    else if (request < 0 && predict_hold_dealloc(upper_freelimit))
+      request = 0;
+  }
+
+  return request;
+}
+
+
 memsize_t memory_target(void)
 {
   /* Determining how much memory we need is a pretty difficult job.  One reason
@@ -445,20 +489,9 @@ memsize_t memory_target(void)
    * made available for other uses!
    */
 
-  assert(upper_freelimit > lower_freelimit);
-
   struct memstate st = { 0, 0, 0, 0, 0, 0, 0, 0 };
   if (unlikely(!read_proc_meminfo(&st))) return MEMSIZE_ERROR;
-
-  const int freepct = pct_free(&st);
-  memsize_t request = 0;
-
-  // Policy: once we hit either freelimit, steer for "freetarget"% free space
-  // TODO: Use /proc/sys/vm/min_free_kbytes when no swap yet allocated?
-  if (freepct < lower_freelimit || freepct > upper_freelimit)
-    request = ideal_swapsize(space_total(&st), space_free(&st));
-
-  return request;
+  return target_from_state(&st);
 }
 
 

@@ -398,7 +398,21 @@ memsize_t swapfs_size(void)
  */
 static bool enable_swapfile(const char file[])
 {
-  if (unlikely(runcommand("/sbin/mkswap", file) != 0))
+  /* Regression note (7469e37): this used to call runcommand("mkswap", ...)
+   * which resolved via PATH (execvp, incl. /usr/sbin).  Hard-coding
+   * "/sbin/mkswap" breaks on merged-usr systems where /sbin is a symlink
+   * that systemd's ProtectSystem=strict / MountAPIVFS may not populate in
+   * the service namespace, or where util-linux moved to /usr/sbin only:
+   * mkswap then fails ENOENT, alloc_swapfile() requests diet, and no swap
+   * is ever added -- apps hit OOM instead.  Plain "mkswap" restores the
+   * old PATH lookup: this relies on the daemon's PATH being trusted
+   * (swapspace.service sets no Environment=PATH, so systemd's default
+   * PATH applies -- an acceptable assumption under ProtectSystem=strict);
+   * the file argument is an internal numeric name and no shell is involved.
+   * Fall back to the absolute path if PATH lacks it.
+   */
+  if (unlikely(runcommand("mkswap", file) != 0 &&
+               runcommand("/sbin/mkswap", file) != 0))
   {
     logm(LOG_ERR, "Could not format swapfile '%s' with mkswap", file);
     return false;
